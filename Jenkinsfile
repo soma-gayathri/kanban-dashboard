@@ -95,9 +95,9 @@ for attempt in {1..12}; do
     fi
 
     if [ "$status" = unhealthy ]; then
-        docker logs kanban-app
-        exit 1
-    fi
+    docker logs kanban-app
+    false
+fi
 
     sleep 5
 done
