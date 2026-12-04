@@ -5,7 +5,9 @@ pipeline {
         skipDefaultCheckout()
         disableConcurrentBuilds()
     }
-
+triggers {
+    githubPush()
+}
     environment {
         AWS_REGION = 'ap-south-1'
         ECR_REGISTRY = '570100093207.dkr.ecr.ap-south-1.amazonaws.com'
