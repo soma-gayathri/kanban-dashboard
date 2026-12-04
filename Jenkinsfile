@@ -77,8 +77,7 @@ rollback() {
     fi
 }
 trap rollback ERR
-echo "Simulated deployment failure for rollback test"
-false
+
 docker run -d \
     --name kanban-app \
     --restart unless-stopped \
