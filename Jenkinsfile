@@ -5,22 +5,23 @@ pipeline {
         skipDefaultCheckout()
         disableConcurrentBuilds()
     }
-triggers {
-    githubPush()
-}
+
+    triggers {
+        githubPush()
+    }
+
     environment {
-        AWS_REGION = 'ap-south-1'
-        ECR_REGISTRY = '570100093207.dkr.ecr.ap-south-1.amazonaws.com'
+        DOCKER_REPO = 'gopalkomma/kanban-dashboard'
     }
 
     stages {
-        stage('Checkout source') {
+        stage('Checkout Source') {
             steps {
                 checkout scm
             }
         }
 
-        stage('Build and tag image') {
+        stage('Build and Tag Image') {
             steps {
                 script {
                     def sha = sh(
@@ -28,66 +29,89 @@ triggers {
                         returnStdout: true
                     ).trim()
 
-                    env.IMAGE_URI = "${env.ECR_REGISTRY}/kanban-app:${env.BUILD_NUMBER}-${sha}"
+                    env.IMAGE_URI = "${DOCKER_REPO}:${BUILD_NUMBER}-${sha}"
                 }
 
                 sh 'docker build -t "$IMAGE_URI" .'
             }
         }
 
-        stage('Push to ECR') {
+        stage('Push to Docker Hub') {
             steps {
-                sh '''#!/bin/bash
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-credentials',
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_TOKEN'
+                    )
+                ]) {
+                    sh '''#!/bin/bash
+set +x
 set -euo pipefail
+
 export DOCKER_CONFIG="$(mktemp -d)"
 trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
 
-/usr/local/bin/aws ecr get-login-password --region "$AWS_REGION" |
-    docker login --username AWS --password-stdin "$ECR_REGISTRY"
+printf '%s' "$DOCKER_TOKEN" | \
+docker login -u "$DOCKER_USER" --password-stdin
 
 docker push "$IMAGE_URI"
+docker pull "$IMAGE_URI"
+
+echo "Registry push and pull successful."
 '''
+                }
             }
         }
 
-        stage('Deploy and health check') {
+        stage('Deploy and Health Check') {
             steps {
                 sh '''#!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 
-# Keep the current container available for rollback.
+had_previous=false
+replacement_started=false
+
 if docker inspect kanban-previous >/dev/null 2>&1; then
-    echo "kanban-previous already exists. Resolve it before deploying."
+    echo "Previous backup container already exists."
     exit 1
 fi
 
-had_previous=false
-if docker inspect kanban-app >/dev/null 2>&1; then
-    docker stop kanban-app
-    docker rename kanban-app kanban-previous
-    had_previous=true
-fi
-
 rollback() {
-    echo "Deployment failed. Restoring previous container."
-    docker rm -f kanban-app >/dev/null 2>&1 || true
+    echo "Deployment failed. Starting rollback."
+
+    if [ "$replacement_started" = true ]; then
+        docker rm -f kanban-app || true
+    fi
+
     if [ "$had_previous" = true ]; then
         docker rename kanban-previous kanban-app
         docker start kanban-app
     fi
 }
+
 trap rollback ERR
+
+if docker inspect kanban-app >/dev/null 2>&1; then
+    docker rename kanban-app kanban-previous
+    had_previous=true
+    docker stop kanban-previous
+fi
+
+replacement_started=true
 
 docker run -d \
     --name kanban-app \
     --restart unless-stopped \
     --memory 256m \
     --cpus 0.5 \
-    -p 80:80 \
+    -p 8081:8080 \
     "$IMAGE_URI"
 
-for attempt in {1..12}; do
-    status=$(docker inspect --format '{{.State.Health.Status}}' kanban-app)
+for attempt in {1..18}; do
+    status=$(docker inspect \
+        --format '{{.State.Health.Status}}' kanban-app)
+
     echo "Health status: $status"
 
     if [ "$status" = healthy ]; then
@@ -95,16 +119,17 @@ for attempt in {1..12}; do
     fi
 
     if [ "$status" = unhealthy ]; then
-    docker logs kanban-app
-    false
-fi
+        docker logs kanban-app
+        false
+    fi
 
     sleep 5
 done
 
 test "$(docker inspect --format '{{.State.Running}}' kanban-app)" = true
 test "$(docker inspect --format '{{.State.Health.Status}}' kanban-app)" = healthy
-curl -fsS --max-time 10 http://127.0.0.1/ | grep -qi '<html'
+
+curl -fsS --max-time 10 http://127.0.0.1:8081/ | grep -qi '<html'
 
 trap - ERR
 
@@ -114,8 +139,22 @@ fi
 
 echo "Deployment and health checks passed."
 docker ps --filter name=kanban-app
+
+docker inspect --format \
+'User={{.Config.User}} Health={{.State.Health.Status}} Memory={{.HostConfig.Memory}} NanoCPUs={{.HostConfig.NanoCpus}}' \
+kanban-app
 '''
             }
+        }
+    }
+
+    post {
+        success {
+            echo 'CI/CD Pipeline completed successfully.'
+        }
+
+        failure {
+            echo 'CI/CD Pipeline failed. Check console output.'
         }
     }
 }
